@@ -1,9 +1,8 @@
 {
   "name": "noxis-bypass-link",
-  "version": "1.3.0",
-  "description": "Noxis Bypass Link Vercel Serverless App",
-  "main": "api/index.js",
+  "version": "1.1.0",
+  "private": true,
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=18.17.0"
   }
 }
