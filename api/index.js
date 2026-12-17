@@ -15,7 +15,7 @@ const ENGINES = {
 const HOSTS = [
   { test: /(^|\.)(sfl\.gl|(khadd?avi)\.(com|net))$/i, engine: "mgvt" },
   {
-    test: /(^|\.)(bicolink\.com|bico\.link|bicosafe\.com|bicolink\.net|bclnk\.net)$/i,
+    test: /(^|\.)(bicolink\.com|bico\.link|bicosafe\.com|bicolink\.net|bclnk\.net|honmia\.com)$/i,
     engine: "umpc",
   },
   {
@@ -28,13 +28,17 @@ const HOSTS = [
   },
 ];
 
+function normalizeInputUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return /^https?:\/\//i.test(s) ? s : "https://" + s;
+}
+
 function pickEngine(url) {
   let host = "";
   try {
-    const normalized = /^https?:\/\//i.test(String(url || "").trim())
-      ? String(url || "").trim()
-      : "https://" + String(url || "").trim();
-    host = new URL(normalized).hostname;
+    const normalized = normalizeInputUrl(url);
+    host = new URL(normalized).hostname.toLowerCase();
   } catch {
     return null;
   }
@@ -42,10 +46,40 @@ function pickEngine(url) {
   return hit ? hit.engine : null;
 }
 
+function setCorsHeaders(res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+}
+
 async function resolveRequest(req) {
-  const u = new URL(req.url, `http://${(req.headers && req.headers.host) || "localhost"}`);
-  const target = u.searchParams.get("url") || "";
-  const forced = u.searchParams.get("engine") || "";
+  const hostHdr = (req && req.headers && req.headers.host) || "localhost";
+  const rawReqUrl = (req && req.url) || "/";
+  const u = new URL(rawReqUrl, `http://${hostHdr}`);
+
+  let target = u.searchParams.get("url") || "";
+  let forced = u.searchParams.get("engine") || "";
+
+  if (!target && req && req.method === "POST") {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const rawBody = Buffer.concat(chunks).toString("utf8").trim();
+      if (rawBody) {
+        if (rawBody.startsWith("{")) {
+          const parsed = JSON.parse(rawBody);
+          target = parsed.url || parsed.link || target;
+          forced = parsed.engine || forced;
+        } else {
+          const params = new URLSearchParams(rawBody);
+          target = params.get("url") || params.get("link") || target;
+          forced = params.get("engine") || forced;
+        }
+      }
+    } catch {}
+  }
+
+  target = normalizeInputUrl(target);
   const engine = forced && ENGINES[forced] ? forced : target ? pickEngine(target) : null;
 
   if (!target) {
@@ -58,22 +92,26 @@ async function resolveRequest(req) {
       },
     };
   }
+
   if (!engine) {
     return {
       status: 422,
       payload: {
         status: false,
         error: "Engine tidak dikenal atau tidak didukung untuk host tersebut.",
+        supported_engines: Object.keys(ENGINES),
       },
     };
   }
 
   try {
     const result = await ENGINES[engine].run(target, {});
+    const isOk = Boolean(result && result.status && result.data && result.data.bypassed_url);
     return {
-      status: result.status ? 200 : 502,
+      status: isOk ? 200 : 502,
       payload: {
         ...result,
+        status: isOk,
         engine,
         engine_label: ENGINES[engine].label,
       },
@@ -84,13 +122,15 @@ async function resolveRequest(req) {
       payload: {
         status: false,
         engine,
-        error: (e && e.message) || "Internal error",
+        engine_label: ENGINES[engine].label,
+        error: (e && e.message) || "Terjadi kesalahan internal saat memproses bypass.",
       },
     };
   }
 }
 
 function sendJson(res, status, payload) {
+  setCorsHeaders(res);
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
@@ -98,6 +138,12 @@ function sendJson(res, status, payload) {
 }
 
 async function handle(req, res) {
+  setCorsHeaders(res);
+  if (req && req.method === "OPTIONS") {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
   const { status, payload } = await resolveRequest(req);
   sendJson(res, status, payload);
 }

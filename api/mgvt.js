@@ -1,25 +1,28 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const {
+  SmartHttpSession,
+  extractUrlFromText,
+  decodeHtmlEntities,
+  DEFAULT_SKIP_HOST_RE,
+} = require("./cf-helper");
 
 const CREDIT = {
   author_skrep: "JH a.k.a Dhika",
   kesayangan: "Fiony Alveria\u2661",
 };
 
-const USER_AGENT =
-  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36";
-
 const VW = 392;
 const VH = 687;
 const MAX_HOP = 10;
-const MAX_ROUND = 5;
+const MAX_ROUND = 4;
 const GATE_RE = /id=["']verify["']/i;
 
-const BASE_HEADERS = {
-  "Accept-Language": "id-ID,id;q=0.9",
-  "User-Agent": USER_AGENT,
-};
+const SKIP_HOST_RE = new RegExp(
+  `(${DEFAULT_SKIP_HOST_RE.source})|(^|\\.)(sfl\\.gl|(khadd?avi)\\.(com|net))$`,
+  "i"
+);
 
 class SflError extends Error {
   constructor(msg, raw) {
@@ -40,12 +43,10 @@ const bersih = (u) => {
     const x = new URL(String(u).replace(/\\/g, "/"));
     x.pathname = x.pathname.replace(/\/{2,}/g, "/");
     return x.href;
-  } catch (e) {
+  } catch {
     return u;
   }
 };
-
-const _kx = crypto;
 
 const _s0 = "xq9-sfl-\u03df7";
 const _h1 = "2796dc0f3760aecb";
@@ -93,7 +94,10 @@ function _expandKey(seed, len) {
   let off = 0;
   let counter = 0;
   while (off < len) {
-    const h = crypto.createHash(_alg1).update(Buffer.concat([block, Buffer.from([counter++])])).digest();
+    const h = crypto
+      .createHash(_alg1)
+      .update(Buffer.concat([block, Buffer.from([counter++])]))
+      .digest();
     h.copy(out, off, 0, Math.min(h.length, len - off));
     off += h.length;
     block = h;
@@ -119,79 +123,60 @@ function derivedKey() {
   return _dF;
 }
 
-function makeClient() {
-  const jar = new Map();
-
-  const cookieHeader = (host) =>
-    jar.has(host) ? [...jar.get(host)].map(([k, v]) => `${k}=${v}`).join("; ") : "";
-
-  const storeCookies = (host, res) => {
-    const sc = res.headers["set-cookie"] || [];
-    if (!sc.length) return;
-    if (!jar.has(host)) jar.set(host, new Map());
-    const store = jar.get(host);
-    for (const c of sc) {
-      const [kv] = c.split(";");
-      const i = kv.indexOf("=");
-      if (i < 1) continue;
-      const name = kv.slice(0, i).trim();
-      const val = kv.slice(i + 1).trim();
-      if (/max-age=0/i.test(c) || /expires=Thu, 01 Jan 1970/i.test(c)) store.delete(name);
-      else store.set(name, val);
+function getCookieValue(session, host, cookieName) {
+  const targetHost = String(host || "").toLowerCase();
+  for (const [key, val] of session.cookies.entries()) {
+    const sep = key.indexOf("::");
+    if (sep < 1) continue;
+    const cHost = key.slice(0, sep);
+    const name = key.slice(sep + 2);
+    if (
+      name === cookieName &&
+      (targetHost === cHost || targetHost.endsWith("." + cHost) || cHost.endsWith("." + targetHost))
+    ) {
+      return val;
     }
-  };
+  }
+  return "";
+}
+
+function makeClient() {
+  const session = new SmartHttpSession({ timeoutMs: 22000 });
 
   const http = async (url, { method = "GET", json, referer } = {}) => {
     const u = new URL(url);
-    const headers = { ...BASE_HEADERS };
-    const ck = cookieHeader(u.host);
-    if (ck) headers["Cookie"] = ck;
-    if (referer) headers["Referer"] = referer;
-    let body;
+    const headers = {};
     if (method === "POST") {
-      headers["Accept"] = "*/*";
+      headers.Accept = "application/json, text/plain, */*";
       headers["Content-Type"] = "application/json";
-      headers["Origin"] = u.origin;
-      headers["Sec-Fetch-Dest"] = "empty";
-      headers["Sec-Fetch-Mode"] = "cors";
-      headers["Sec-Fetch-Site"] = "same-origin";
-      body = JSON.stringify(json || {});
-    } else {
-      headers["Accept"] = "text/html,application/xhtml+xml,*/*;q=0.8";
-      headers["Upgrade-Insecure-Requests"] = "1";
+      headers["X-Requested-With"] = "XMLHttpRequest";
     }
-
-    let res;
     try {
-      res = await fetch(url, {
+      const res = await session.requestOnce(url, {
         method,
+        body: method === "POST" ? JSON.stringify(json || {}) : undefined,
+        referer: referer || "",
         headers,
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(30000),
+        timeoutMs: 22000,
       });
+      return {
+        status: res.status,
+        location: res.location,
+        text: res.text,
+        cfChallenge: res.cfChallenge,
+        host: u.host,
+      };
     } catch (e) {
       throw new SflError("Gagal terhubung ke " + u.host + ".", rawOf(e));
     }
-
-    const text = await res.text();
-    const setCookie =
-      typeof res.headers.getSetCookie === "function"
-        ? res.headers.getSetCookie()
-        : res.headers.get("set-cookie")
-          ? [res.headers.get("set-cookie")]
-          : [];
-    storeCookies(u.host, { headers: { "set-cookie": setCookie } });
-    return { status: res.status, location: res.headers.get("location"), text };
   };
 
   const makeToken = (host) => {
-    const bucket = jar.get(host);
-    const xsrf = bucket && bucket.get("XSRF-TOKEN");
+    const xsrf = getCookieValue(session, host, "XSRF-TOKEN");
     if (!xsrf) {
       throw new SflError(
-        "Cookie XSRF-TOKEN tidak ada.",
-        "host=" + host + " cookies=[" + (bucket ? [...bucket.keys()].join(",") : "") + "]"
+        "Cookie XSRF-TOKEN tidak tersedia (kemungkinan terkena challenge Cloudflare atau sesi belum terbentuk).",
+        "host=" + host
       );
     }
     const u = "#" + Buffer.from(derivedKey()).toString("base64");
@@ -200,6 +185,12 @@ function makeClient() {
 
   const api = async (page, path, json) => {
     const res = await http(new URL(path, page).href, { method: "POST", json, referer: page });
+    if (res.cfChallenge) {
+      throw new SflError(
+        `Endpoint ${path} ditantang oleh Cloudflare (HTTP ${res.status}).`,
+        res.text
+      );
+    }
     if (res.status < 200 || res.status >= 300) {
       if (res.status === 419)
         throw new SflError("Sesi/token ditolak server (419), coba jalankan ulang.", `${path} :: ${res.text}`);
@@ -209,7 +200,7 @@ function makeClient() {
     }
     try {
       return JSON.parse(res.text);
-    } catch (e) {
+    } catch {
       throw new SflError(`Response ${path} bukan JSON.`, res.text);
     }
   };
@@ -217,20 +208,24 @@ function makeClient() {
   const sniffBody = (html, base) => {
     const form = html.match(/<form[^>]+action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i);
     if (form && !/method=["']?post/i.test(form[0].match(/^<form[^>]*>/i)[0])) {
-      const u = new URL(form[1], base);
+      const u = new URL(decodeHtmlEntities(form[1]), base);
       for (const mm of form[2].matchAll(/<input[^>]+>/gi)) {
         const n = mm[0].match(/name=["']([^"']+)["']/i);
         const v = mm[0].match(/value=["']([^"']*)["']/i);
-        if (n) u.searchParams.set(n[1], v ? v[1] : "");
+        if (n) u.searchParams.set(n[1], v ? decodeHtmlEntities(v[1]) : "");
       }
       return u.href;
     }
-    const meta = html.match(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'>\s]+)/i);
-    if (meta) return new URL(meta[1], base).href;
-    const js = html.match(/(?:window\.|document\.|top\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']/i);
-    if (js) return new URL(js[1], base).href;
+    const meta = html.match(
+      /<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'>\s]+)/i
+    );
+    if (meta) return new URL(decodeHtmlEntities(meta[1]), base).href;
+    const js = html.match(
+      /(?:window\.|document\.|top\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']/i
+    );
+    if (js) return new URL(decodeHtmlEntities(js[1]), base).href;
     const rep = html.match(/location\.replace\(\s*["']([^"']+)["']\s*\)/i);
-    if (rep) return new URL(rep[1], base).href;
+    if (rep) return new URL(decodeHtmlEntities(rep[1]), base).href;
     return null;
   };
 
@@ -239,33 +234,45 @@ function makeClient() {
       const j = JSON.parse(body);
       const u = j && (j.url || j.target || j.link || j.redirect);
       if (u) return new URL(u, base).href;
-    } catch (e) {}
+    } catch {}
     const hop = sniffBody(body, base);
     if (hop && hop !== base) return hop;
-    const SKIP =
-      /(^|\.)(sfl\.gl|(khadd?avi)\.(com|net)|w3\.org|google\.com|googleapis\.com|gstatic\.com|cloudflare\.com|jquery\.com|facebook\.com|twitter\.com)$/i;
-    for (const mm of body.replace(/\\+\//g, "/").matchAll(/https?:\/\/[^\s"'<>\\)]+/gi)) {
-      try {
-        const u = new URL(mm[0]);
-        if (!SKIP.test(u.hostname)) return u.href;
-      } catch (e) {}
-    }
+    const extracted = extractUrlFromText(body, base, SKIP_HOST_RE);
+    if (extracted) return extracted;
     return null;
   };
 
   const navigate = async (start, referer, chain) => {
     let url = start;
     let prev = referer || "";
+    let lastCf = false;
     for (let i = 0; i < MAX_HOP; i++) {
       const res = await http(url, { referer: prev });
-      chain.push({ url, status: res.status });
+      lastCf = Boolean(res.cfChallenge);
+      chain.push({ url, status: res.status, cfChallenge: lastCf });
+
       if (res.status >= 300 && res.status < 400 && res.location) {
         prev = url;
         url = new URL(res.location, url).href;
         continue;
       }
-      if (res.status >= 400)
-        throw new SflError("Server menolak request (HTTP " + res.status + ").", url + " :: " + res.text);
+
+      // Coba ekstrak URL tujuan langsung jika tersedia di halaman
+      const directDest = !lastCf ? extractUrlFromText(res.text, url, SKIP_HOST_RE) : null;
+      if (directDest && !isSfl(new URL(directDest).hostname)) {
+        return { url: directDest, body: res.text, gate: false, directDestination: directDest };
+      }
+
+      if (res.status >= 400) {
+        if (lastCf) {
+          throw new SflError(
+            `Halaman ${new URL(url).hostname} diblokir/ditantang Cloudflare (HTTP ${res.status}).`,
+            url
+          );
+        }
+        throw new SflError("Server menolak request (HTTP " + res.status + ").", url);
+      }
+
       if (GATE_RE.test(res.text)) return { url, body: res.text, gate: true };
       const next = sniffBody(res.text, url);
       if (next && next !== url) {
@@ -273,9 +280,9 @@ function makeClient() {
         url = next;
         continue;
       }
-      return { url, body: res.text, gate: false };
+      return { url, body: res.text, gate: false, cfChallenge: lastCf };
     }
-    throw new SflError("Redirect terlalu banyak (>: " + MAX_HOP + ").", chain.map((c) => c.url).join(" -> "));
+    throw new SflError("Redirect terlalu banyak (> " + MAX_HOP + ").", chain.map((c) => c.url).join(" -> "));
   };
 
   const finalize = async (start, referer, chain) => {
@@ -290,11 +297,16 @@ function makeClient() {
         url = new URL(res.location, url).href;
         continue;
       }
-      if (res.status >= 400)
-        throw new SflError("Server menolak request (HTTP " + res.status + ").", url + " :: " + res.text);
+      if (res.status >= 400) {
+        if (res.cfChallenge) {
+          throw new SflError(`Tahap akhir ditantang Cloudflare (HTTP ${res.status}).`, url);
+        }
+        throw new SflError("Server menolak request (HTTP " + res.status + ").", url);
+      }
       const next = sniffFinal(res.text, url);
-      if (!next || next === url)
-        throw new SflError("Tujuan akhir tidak ditemukan di halaman /ready/go.", url + " :: " + res.text);
+      if (!next || next === url) {
+        throw new SflError("Tujuan akhir tidak ditemukan di halaman /ready/go.", url);
+      }
       prev = url;
       url = next;
     }
@@ -305,29 +317,43 @@ function makeClient() {
     checkCredit();
     const chain = [];
     let page = await navigate(startUrl, "", chain);
+    if (page.directDestination) {
+      return bersih(page.directDestination);
+    }
 
     for (let round = 0; round < MAX_ROUND; round++) {
-      if (!page.gate)
+      if (!page.gate) {
+        const fallbackDest = extractUrlFromText(page.body || "", page.url, SKIP_HOST_RE);
+        if (fallbackDest) return bersih(fallbackDest);
+        if (page.cfChallenge) {
+          throw new SflError(
+            "Halaman gate SafelinkU terhalang Cloudflare JS/Managed challenge.",
+            page.url
+          );
+        }
         throw new SflError(
-          "Halaman gate SafelinkU tidak ditemukan (mungkin struktur berubah).",
+          "Halaman gate SafelinkU tidak ditemukan atau URL tujuan tidak tersedia.",
           page.url
         );
+      }
 
       const host = new URL(page.url).host;
       const s = await api(page.url, "/api/session", { _token: makeToken(host) });
-      if (s.captcha || s.passcode)
+      if (s.captcha || s.passcode) {
         throw new SflError("Link ini butuh captcha/passcode, tidak bisa diproses otomatis.", JSON.stringify(s));
+      }
 
       if (s.step === 1) {
-        await sleep(12000);
+        await sleep(3500);
         const v = await api(page.url, "/api/verify", { _a: 0 });
         const next = new URL(v.target || "/redirect.php", page.url).href;
         page = await navigate(next, page.url, chain);
+        if (page.directDestination) return bersih(page.directDestination);
         continue;
       }
 
       if (s.step === 2) {
-        await sleep(5000);
+        await sleep(2000);
         const a = Math.floor(Math.random() * 1000);
         const size = (VW + a) * 2 + "." + (VH + a) * 2;
         const g = await api(page.url, "/api/go", { key: a, size, ado: null });
@@ -338,10 +364,10 @@ function makeClient() {
 
       throw new SflError("Step tidak dikenal: " + s.step, JSON.stringify(s));
     }
-    throw new SflError("Terlalu banyak putaran gate (>: " + MAX_ROUND + ").", chain.map((c) => c.url).join(" -> "));
+    throw new SflError("Terlalu banyak putaran gate (> " + MAX_ROUND + ").", chain.map((c) => c.url).join(" -> "));
   };
 
-  return { resolve, http, jar, makeToken, api };
+  return { resolve, http, session };
 }
 
 async function bypass(input) {
@@ -356,8 +382,12 @@ async function bypass(input) {
   };
   try {
     if (!input) throw new SflError("Link belum diisi.", "input kosong");
-    const matchUrl = String(input).match(/(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:sfl\.gl|(?:khadd?avi)\.(?:com|net))(?:\/[^\s]*)?/i);
-    if (!matchUrl) throw new SflError("Link harus dari domain sfl.gl, khaddavi.net, atau khaddavi.com.", String(input));
+    const matchUrl = String(input).match(
+      /(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:sfl\.gl|(?:khadd?avi)\.(?:com|net))(?:\/[^\s]*)?/i
+    );
+    if (!matchUrl) {
+      throw new SflError("Link harus dari domain sfl.gl, khaddavi.net, atau khaddavi.com.", String(input));
+    }
 
     const startUrl = /^https?:\/\//i.test(matchUrl[0]) ? matchUrl[0] : "https://" + matchUrl[0];
     const client = makeClient();
@@ -366,7 +396,7 @@ async function bypass(input) {
     let hostName = "";
     try {
       hostName = new URL(final).hostname;
-    } catch (e) {}
+    } catch {}
 
     result.status = true;
     result.data = {
@@ -376,8 +406,8 @@ async function bypass(input) {
       steps: [],
     };
   } catch (error) {
-    result.error = error.message || "Unknown Error";
-    if (error.raw) result.raw = error.raw;
+    result.error = (error && error.message) || "Unknown Error";
+    if (error && error.raw) result.raw = error.raw;
   }
   result.execution_time_ms = Date.now() - t0;
   return result;
@@ -393,5 +423,4 @@ async function directHandler(req, res) {
 }
 
 module.exports = { bypass, CREDIT, directHandler };
-
 module.exports.default = directHandler;

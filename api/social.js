@@ -1,198 +1,139 @@
 "use strict";
 
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const {
+  SmartHttpSession,
+  extractUrlFromText,
+  tryDecodeBase64Url,
+  DEFAULT_SKIP_HOST_RE,
+} = require("./cf-helper");
 
 const SOCIAL_HOST_RE =
   /(^|\.)(rekonise\.com|sub2unlock\.(com|net)|ytsubme\.com|sub4unlock\.(io|com|co|net|org|me)|unlocknow\.net|sub2get\.com|subfinal\.com|mboost\.me|social-unlock\.com|socialwolvez\.com|paster\.(so|gg)|cuty\.io|adfoc\.us|mendationforc\.info)$/i;
 
-const SKIP_HOST_RE =
-  /(^|\.)(rekonise\.com|sub2unlock\.(com|net)|ytsubme\.com|sub4unlock\.(io|com|co|net|org|me)|unlocknow\.net|sub2get\.com|subfinal\.com|mboost\.me|social-unlock\.com|socialwolvez\.com|paster\.(so|gg)|cuty\.io|adfoc\.us|mendationforc\.info|facebook\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|discord\.com|discord\.gg|google\.com|googleapis\.com|gstatic\.com|cloudflare\.com|cloudflareinsights\.com|jsdelivr\.net|unpkg\.com|bootstrapcdn\.com|fontawesome\.com|jquery\.com|w3\.org|googletagmanager\.com|google-analytics\.com|doubleclick\.net|sentry\.io)$/i;
+const SKIP_HOST_RE = new RegExp(
+  `(${DEFAULT_SKIP_HOST_RE.source})|(^|\\.)(rekonise\\.com|sub2unlock\\.(com|net)|ytsubme\\.com|sub4unlock\\.(io|com|co|net|org|me)|unlocknow\\.net|sub2get\\.com|subfinal\\.com|mboost\\.me|social-unlock\\.com|socialwolvez\\.com|paster\\.(so|gg)|cuty\\.io|adfoc\\.us|mendationforc\\.info)$`,
+  "i"
+);
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function decodeEntities(s) {
-  return String(s || "")
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
-}
-
-function decodeB64(str) {
+function isExternalDest(urlStr, sourceUrl) {
   try {
-    let norm = String(str || "").trim().replace(/-/g, "+").replace(/_/g, "/");
-    while (norm.length % 4) norm += "=";
-    return Buffer.from(norm, "base64").toString("utf8");
-  } catch {
-    return "";
-  }
-}
-
-function isAssetOrTrackerUrl(u) {
-  const path = (u.pathname || "").toLowerCase();
-  if (
-    path.includes("/beacon.min.js") ||
-    path.includes("/cdn-cgi/") ||
-    /\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|map)(?:$|[?#])/i.test(path)
-  ) {
+    const u = new URL(urlStr);
+    if (!/^https?:$/i.test(u.protocol)) return false;
+    const h = u.hostname.toLowerCase();
+    if (SKIP_HOST_RE.test(h)) return false;
+    if (sourceUrl && u.href === sourceUrl) return false;
     return true;
-  }
-  return false;
-}
-
-function guessDestination(text, sourceUrl) {
-  if (!text) return null;
-  const cleaned = String(text).replace(/\\\//g, "/");
-  const matches = cleaned.match(/https?:\/\/[^\s"'<>\\)\]]+/gi) || [];
-  for (const raw of matches) {
-    try {
-      const u = new URL(raw.replace(/[,;'"`\]]+$/, ""));
-      if (!SKIP_HOST_RE.test(u.hostname) && !isAssetOrTrackerUrl(u) && u.href !== sourceUrl) {
-        return u.href;
-      }
-    } catch {}
-  }
-  return null;
-}
-
-class SimpleSession {
-  constructor() {
-    this.cookies = new Map();
-  }
-  storeCookies(res, url) {
-    const host = new URL(url).hostname;
-    const list =
-      typeof res.headers.getSetCookie === "function"
-        ? res.headers.getSetCookie()
-        : res.headers.get("set-cookie")
-          ? [res.headers.get("set-cookie")]
-          : [];
-    for (const c of list) {
-      const [pair] = c.split(";");
-      const eq = pair.indexOf("=");
-      if (eq > 0) {
-        this.cookies.set(`${host}:${pair.slice(0, eq).trim()}`, pair.slice(eq + 1).trim());
-      }
-    }
-  }
-  cookieHeader(url) {
-    const host = new URL(url).hostname;
-    const out = [];
-    for (const [k, v] of this.cookies) {
-      const [h, name] = k.split(":");
-      if (host === h || host.endsWith("." + h)) out.push(`${name}=${v}`);
-    }
-    return out.join("; ");
-  }
-  async get(url, opts = {}) {
-    let cur = url;
-    for (let hop = 0; hop < 8; hop++) {
-      const headers = {
-        "User-Agent": UA,
-        Accept: opts.accept || "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
-        ...(opts.headers || {}),
-      };
-      const ck = this.cookieHeader(cur);
-      if (ck) headers.Cookie = ck;
-      const res = await fetch(cur, {
-        method: "GET",
-        headers,
-        redirect: "manual",
-        signal: AbortSignal.timeout(opts.timeoutMs || 18000),
-      });
-      this.storeCookies(res, cur);
-      if ([301, 302, 303, 307, 308].includes(res.status)) {
-        const loc = res.headers.get("location");
-        if (!loc) break;
-        cur = new URL(loc, cur).href;
-        continue;
-      }
-      const text = await res.text();
-      return { status: res.status, url: cur, headers: res.headers, text };
-    }
-    throw new Error("Terlalu banyak redirect pada social unlock.");
-  }
-  async postJson(url, payload, opts = {}) {
-    const headers = {
-      "User-Agent": UA,
-      Accept: "application/json, text/plain, */*",
-      "Content-Type": "application/json",
-      ...(opts.headers || {}),
-    };
-    const ck = this.cookieHeader(url);
-    if (ck) headers.Cookie = ck;
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload || {}),
-      signal: AbortSignal.timeout(opts.timeoutMs || 12000),
-    });
-    this.storeCookies(res, url);
-    const text = await res.text();
-    return { status: res.status, url, headers: res.headers, text };
+  } catch {
+    return false;
   }
 }
 
 async function bypassRekonise(parsedUrl, trace) {
-  const s = new SimpleSession();
+  const s = new SmartHttpSession({ timeoutMs: 18000 });
   const path = parsedUrl.pathname;
-  const r = await s.get(`https://api.rekonise.com/social-unlocks${path}`, {
-    accept: "application/json, text/plain, */*",
-  });
-  trace.push(`rekonise api -> ${r.status}`);
-  let data = null;
+
+  // Langkah 1: Coba endpoint API Rekonise
   try {
-    data = JSON.parse(r.text);
-  } catch {
-    throw new Error("Respon api.rekonise.com bukan JSON.");
-  }
-  if (data && data.url) return data.url;
-  const ut = data && data.unlock_token;
-  if (ut) {
-    const deadline = Date.now() + 35000;
-    while (Date.now() < deadline) {
-      await delay(5000);
-      const uRes = await s.get(
-        `https://api.rekonise.com/social-unlocks${path}/unlock?token=${encodeURIComponent(ut)}`,
-        { accept: "application/json, text/plain, */*" }
-      );
-      trace.push(`rekonise unlock poll -> ${uRes.status}`);
-      if (uRes.status === 200) {
-        try {
-          const d2 = JSON.parse(uRes.text);
-          if (d2 && d2.url) return d2.url;
-        } catch {}
+    const r = await s.follow(`https://api.rekonise.com/social-unlocks${path}`, {
+      headers: { Accept: "application/json, text/plain, */*" },
+      timeoutMs: 15000,
+    });
+    trace.push(`rekonise api -> ${r.status}`);
+    let data = null;
+    try {
+      data = JSON.parse(r.text);
+    } catch {}
+
+    if (data && data.url && isExternalDest(data.url, parsedUrl.href)) {
+      return data.url;
+    }
+
+    const ut = data && data.unlock_token;
+    if (ut) {
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline) {
+        await delay(3500);
+        const uRes = await s.requestOnce(
+          `https://api.rekonise.com/social-unlocks${path}/unlock?token=${encodeURIComponent(ut)}`,
+          {
+            method: "GET",
+            referer: parsedUrl.href,
+            headers: { Accept: "application/json, text/plain, */*" },
+            timeoutMs: 12000,
+          }
+        );
+        trace.push(`rekonise unlock poll -> ${uRes.status}`);
+        if (uRes.status === 200) {
+          try {
+            const d2 = JSON.parse(uRes.text);
+            if (d2 && d2.url && isExternalDest(d2.url, parsedUrl.href)) return d2.url;
+          } catch {}
+          const polledDest = extractUrlFromText(uRes.text, parsedUrl.href, SKIP_HOST_RE);
+          if (polledDest) return polledDest;
+        }
       }
     }
+
+    const apiDest = extractUrlFromText(r.text, parsedUrl.href, SKIP_HOST_RE);
+    if (apiDest) return apiDest;
+  } catch {}
+
+  // Langkah 2: Fallback ambil halaman Rekonise langsung via HTTP native + CF helper
+  const pageRes = await s.follow(parsedUrl.href, { maxHops: 8 });
+  trace.push(`rekonise page -> ${pageRes.status}`);
+  if (pageRes.url && isExternalDest(pageRes.url, parsedUrl.href)) return pageRes.url;
+
+  const pageDest = extractUrlFromText(pageRes.text, pageRes.url || parsedUrl.href, SKIP_HOST_RE);
+  if (pageDest) return pageDest;
+
+  if (pageRes.cfChallenge) {
+    throw new Error(`rekonise: terhalang tantangan keamanan Cloudflare (HTTP ${pageRes.status}).`);
   }
-  const dest = guessDestination(JSON.stringify(data), parsedUrl.href);
-  if (dest) return dest;
   throw new Error("rekonise: gagal mendapatkan URL tujuan.");
 }
 
 async function bypassSub2UnlockCom(parsedUrl, trace) {
   const vid = parsedUrl.pathname.replace(/^\/+|\/+$/g, "").split("/").pop() || "";
-  const s = new SimpleSession();
-  const r = await s.get(`https://sub2unlock.com/link/unlock/${encodeURIComponent(vid)}`);
-  trace.push(`sub2unlock.com unlock -> ${r.status}`);
-  const m =
-    r.text.match(/<a[^>]+id=["']link["'][^>]+href=["']([^"']+)["']/i) ||
-    r.text.match(/href=["'](https?:\/\/[^"']+)["'][^>]*id=["']link["']/i);
-  if (m && m[1].startsWith("http")) return m[1];
-  const dest = guessDestination(r.text, parsedUrl.href);
-  if (dest) return dest;
+  const s = new SmartHttpSession({ timeoutMs: 18000 });
+
+  const mainRes = await s.follow(parsedUrl.href, { maxHops: 8 });
+  trace.push(`sub2unlock.com page -> ${mainRes.status}`);
+  if (mainRes.url && isExternalDest(mainRes.url, parsedUrl.href)) return mainRes.url;
+
+  const fromMain = extractUrlFromText(mainRes.text, mainRes.url || parsedUrl.href, SKIP_HOST_RE);
+  if (fromMain) return fromMain;
+
+  if (vid) {
+    const r = await s.follow(`https://sub2unlock.com/link/unlock/${encodeURIComponent(vid)}`, {
+      referer: parsedUrl.href,
+      maxHops: 8,
+    });
+    trace.push(`sub2unlock.com unlock -> ${r.status}`);
+    if (r.url && isExternalDest(r.url, parsedUrl.href)) return r.url;
+
+    const m =
+      r.text.match(/<a[^>]+id=["']link["'][^>]+href=["']([^"']+)["']/i) ||
+      r.text.match(/href=["'](https?:\/\/[^"']+)["'][^>]*id=["']link["']/i);
+    if (m && m[1] && isExternalDest(m[1], parsedUrl.href)) return m[1];
+
+    const fromUnlock = extractUrlFromText(r.text, r.url || parsedUrl.href, SKIP_HOST_RE);
+    if (fromUnlock) return fromUnlock;
+  }
+
+  if (mainRes.cfChallenge) {
+    throw new Error(`sub2unlock.com: terhalang tantangan keamanan Cloudflare (HTTP ${mainRes.status}).`);
+  }
   throw new Error("sub2unlock.com: URL tujuan tidak ditemukan.");
 }
 
 async function bypassSub2UnlockNet(parsedUrl, trace) {
-  const s = new SimpleSession();
-  const r = await s.get(parsedUrl.href);
+  const s = new SmartHttpSession({ timeoutMs: 18000 });
+  const r = await s.follow(parsedUrl.href, { maxHops: 8 });
   trace.push(`sub2unlock.net get -> ${r.status}`);
+  if (r.url && isExternalDest(r.url, parsedUrl.href)) return r.url;
+
   const pats = [
     /attr\(["']href["'],\s*["'](https?:\/\/[^"']+)["']/i,
     /id=["']theLinkID["'][^>]*>([^<]+)</i,
@@ -201,138 +142,131 @@ async function bypassSub2UnlockNet(parsedUrl, trace) {
   ];
   for (const pat of pats) {
     const m = r.text.match(pat);
-    if (m && String(m[1]).trim().startsWith("http")) return String(m[1]).trim();
+    if (m && String(m[1]).trim() && isExternalDest(String(m[1]).trim(), parsedUrl.href)) {
+      return String(m[1]).trim();
+    }
   }
-  const dest = guessDestination(r.text, parsedUrl.href);
+
+  const dest = extractUrlFromText(r.text, r.url || parsedUrl.href, SKIP_HOST_RE);
   if (dest) return dest;
+
+  if (r.cfChallenge) {
+    throw new Error(`sub2unlock.net: terhalang tantangan keamanan Cloudflare (HTTP ${r.status}).`);
+  }
   throw new Error("sub2unlock.net: URL tujuan tidak ditemukan.");
 }
 
 async function bypassYtSubMe(parsedUrl, trace) {
-  const s = new SimpleSession();
-  const r = await s.get(parsedUrl.href);
+  const s = new SmartHttpSession({ timeoutMs: 18000 });
+  const r = await s.follow(parsedUrl.href, { maxHops: 8 });
   trace.push(`ytsubme get -> ${r.status}`);
+  if (r.url && isExternalDest(r.url, parsedUrl.href)) return r.url;
+
   const m =
     r.text.match(/<a[^>]+id=["']link["'][^>]+href=["']([^"']+)["']/i) ||
     r.text.match(/href=["'](https?:\/\/[^"']+)["'][^>]*id=["']link["']/i);
-  if (m && m[1].startsWith("http")) return m[1];
-  const dest = guessDestination(r.text, parsedUrl.href);
+  if (m && m[1] && isExternalDest(m[1], parsedUrl.href)) return m[1];
+
+  const dest = extractUrlFromText(r.text, r.url || parsedUrl.href, SKIP_HOST_RE);
   if (dest) return dest;
+
+  if (r.cfChallenge) {
+    throw new Error(`ytsubme: terhalang tantangan keamanan Cloudflare (HTTP ${r.status}).`);
+  }
   throw new Error("ytsubme: URL tujuan tidak ditemukan.");
 }
 
 async function bypassSub4Unlock(parsedUrl, trace) {
-  const s = new SimpleSession();
-  const r = await s.get(parsedUrl.href);
+  const s = new SmartHttpSession({ timeoutMs: 20000 });
+  const r = await s.follow(parsedUrl.href, { maxHops: 8 });
   trace.push(`sub4unlock get -> ${r.status}`);
   const html = r.text || "";
 
-  // Jika langsung redirect ke URL eksternal non-tracker
-  if (r.url && r.url !== parsedUrl.href) {
-    try {
-      const ru = new URL(r.url);
-      if (!SKIP_HOST_RE.test(ru.hostname) && !isAssetOrTrackerUrl(ru)) {
-        return ru.href;
-      }
-    } catch {}
+  if (r.url && isExternalDest(r.url, parsedUrl.href)) {
+    return r.url;
   }
 
-  // Pola eksplisit URL tujuan di script / tombol / redirect / base64
-  const pats = [
-    /(?:window\.location(?:\.href)?|window\.open|location\.replace)\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/i,
-    /(?:var|let|const)\s+(?:link|url|target|dest|destination|redirect|unlock_url|final_url)\w*\s*=\s*["'`](https?:\/\/[^"'`]+)["'`]/i,
-    /<a[^>]+(?:id|class)=["'][^"']*(?:link|getlink|unlock|dest|continue|go)[^"']*["'][^>]+href=["'](https?:\/\/[^"']+)["']/i,
-    /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]+(?:id|class)=["'][^"']*(?:link|getlink|unlock|dest|continue|go)/i,
-    /data-(?:url|link|href|target|dest)=["'](https?:\/\/[^"']+)["']/i,
-  ];
-  for (const pat of pats) {
-    const m = html.match(pat);
-    if (m && m[1]) {
-      try {
-        const u = new URL(decodeEntities(m[1]).trim());
-        if (!SKIP_HOST_RE.test(u.hostname) && !isAssetOrTrackerUrl(u) && u.href !== parsedUrl.href) {
-          return u.href;
-        }
-      } catch {}
-    }
+  const extracted = extractUrlFromText(html, r.url || parsedUrl.href, SKIP_HOST_RE);
+  if (extracted) return extracted;
+
+  for (const m of html.matchAll(/atob\s*\(\s*["']([A-Za-z0-9+/=_-]{8,})["']\s*\)/g)) {
+    const dec = tryDecodeBase64Url(m[1]);
+    if (dec && isExternalDest(dec, parsedUrl.href)) return dec;
   }
 
-  // Cek base64 (atob / b64 string panjang)
-  for (const m of html.matchAll(/atob\s*\(\s*["']([A-Za-z0-9+/=_-]{16,})["']\s*\)/g)) {
-    const dec = decodeB64(m[1]).trim();
-    if (/^https?:\/\//i.test(dec)) {
-      try {
-        const u = new URL(dec);
-        if (!SKIP_HOST_RE.test(u.hostname) && !isAssetOrTrackerUrl(u)) return u.href;
-      } catch {}
-    }
-  }
-
-  // Cek endpoint unlock umum jika ada slug/id
   const slug = parsedUrl.pathname.replace(/^\/+|\/+$/g, "").split("/").pop() || "";
   if (slug) {
     for (const ep of ["/unlock", "/api/unlock", "/get-link", "/go"]) {
       try {
-        const resPost = await s.postJson(`https://${parsedUrl.hostname}${ep}`, { slug, id: slug, code: slug });
-        const fromJson = guessDestination(resPost.text, parsedUrl.href);
+        const resPost = await s.requestOnce(`https://${parsedUrl.hostname}${ep}`, {
+          method: "POST",
+          referer: parsedUrl.href,
+          headers: {
+            Accept: "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+          },
+          body: JSON.stringify({ slug, id: slug, code: slug }),
+          timeoutMs: 12000,
+        });
+        const fromJson = extractUrlFromText(resPost.text, parsedUrl.href, SKIP_HOST_RE);
         if (fromJson) return fromJson;
       } catch {}
     }
   }
 
-  const dest = guessDestination(html, parsedUrl.href);
-  if (dest) return dest;
-  throw new Error("sub4unlock: halaman membutuhkan interaksi/captcha di browser atau URL tujuan tidak ter-embed di HTML awal.");
+  if (r.cfChallenge) {
+    throw new Error(
+      `sub4unlock: halaman dilindungi tantangan keamanan Cloudflare (HTTP ${r.status}).`
+    );
+  }
+  throw new Error(
+    "sub4unlock: URL tujuan tidak ditemukan pada respons HTTP native (mungkin butuh interaksi/captcha di browser)."
+  );
 }
 
 async function bypassGenericSocial(parsedUrl, trace) {
   const host = parsedUrl.hostname.toLowerCase();
-  const s = new SimpleSession();
-  const r = await s.get(parsedUrl.href, { timeoutMs: 20000 });
+  const s = new SmartHttpSession({ timeoutMs: 20000 });
+  const r = await s.follow(parsedUrl.href, { maxHops: 8 });
   trace.push(`generic ${host} -> ${r.status}`);
   const html = r.text || "";
 
-  const patterns = [
-    /window\.location\.href\s*=\s*["'](https?:\/\/[^"']+)/i,
-    /window\.open\(["'](https?:\/\/[^"']+)/i,
-    /(?:var|let|const)\s+(?:dest|target|url|link|redirect|destination|final_url)\w*\s*=\s*["'](https?:\/\/[^"']+)/i,
-    /attr\(["']href["'],\s*["'](https?:\/\/[^"']+)/i,
-    /<a[^>]+id=["'](?:link|getlink|thelink|dest|unlock|continue)[^"']*["'][^>]+href=["']([^"']+)["']/i,
-    /<a[^>]+href=["']([^"']+)["'][^>]+id=["'](?:link|getlink|thelink|dest|unlock|continue)[^"']*["']/i,
-    /class=["'][^"']*(?:get-link|btn-get|destination|unlock-btn)[^"']*["'][^>]+href=["']([^"']+)["']/i,
-    /href=["']([^"']+)["'][^>]*class=["'][^"']*(?:get-link|btn-get|destination|unlock-btn)/i,
-    /data-captcha-url=["'](https?:\/\/[^"']+)/i,
-  ];
-
-  for (const pat of patterns) {
-    const m = html.match(pat);
-    if (m && m[1] && m[1].startsWith("http")) return m[1];
-  }
-
-  for (const m of html.matchAll(/atob\(["']([A-Za-z0-9+/=_-]{20,})["']\)/g)) {
-    const dec = decodeB64(m[1]);
-    if (dec.startsWith("http")) return dec;
-  }
-
-  for (const ep of ["/api/link", "/api/unlock", "/api/get", "/unlock", "/get-link"]) {
-    try {
-      const r2 = await s.postJson(`https://${host}${ep}`, { id: parsedUrl.pathname.replace(/^\/+|\/+$/g, "") });
-      if ((r2.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
-        const d = JSON.parse(r2.text);
-        for (const k of ["url", "destination", "link", "target"]) {
-          if (d && typeof d[k] === "string" && d[k].startsWith("http")) return d[k];
-        }
-      }
-    } catch {}
-  }
-
-  if (r.url !== parsedUrl.href && !r.url.replace(/\/+$/, "").endsWith(host)) {
+  if (r.url && isExternalDest(r.url, parsedUrl.href)) {
     return r.url;
   }
 
-  const dest = guessDestination(html, parsedUrl.href);
-  if (dest) return dest;
-  throw new Error(`${host}: URL tujuan tidak ditemukan.`);
+  const extracted = extractUrlFromText(html, r.url || parsedUrl.href, SKIP_HOST_RE);
+  if (extracted) return extracted;
+
+  for (const m of html.matchAll(/atob\(["']([A-Za-z0-9+/=_-]{8,})["']\)/g)) {
+    const dec = tryDecodeBase64Url(m[1]);
+    if (dec && isExternalDest(dec, parsedUrl.href)) return dec;
+  }
+
+  const slug = parsedUrl.pathname.replace(/^\/+|\/+$/g, "");
+  for (const ep of ["/api/link", "/api/unlock", "/api/get", "/unlock", "/get-link"]) {
+    try {
+      const r2 = await s.requestOnce(`https://${host}${ep}`, {
+        method: "POST",
+        referer: parsedUrl.href,
+        headers: {
+          Accept: "application/json, text/plain, */*",
+          "Content-Type": "application/json",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: JSON.stringify({ id: slug, slug }),
+        timeoutMs: 12000,
+      });
+      const fromApi = extractUrlFromText(r2.text, parsedUrl.href, SKIP_HOST_RE);
+      if (fromApi) return fromApi;
+    } catch {}
+  }
+
+  if (r.cfChallenge) {
+    throw new Error(`${host}: terhalang tantangan keamanan Cloudflare (HTTP ${r.status}).`);
+  }
+  throw new Error(`${host}: URL tujuan tidak ditemukan pada respons HTTP native.`);
 }
 
 async function bypassSocial(inputUrl) {
@@ -391,7 +325,7 @@ async function bypassSocial(inputUrl) {
       steps: trace,
     };
   } catch (err) {
-    result.error = (err && err.message) || "Gagal bypass Social Unlock.";
+    result.error = (err && err.message) || "Gagal memproses bypass Social Unlock.";
   }
 
   result.execution_time_ms = Date.now() - t0;
