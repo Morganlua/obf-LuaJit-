@@ -9,20 +9,23 @@ const MOBILE_UA =
 const IOS_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
 
+const INTERMEDIATE_HOST_RE =
+  /(^|\.)(nolatec\.org|bicosafe\.com|bicolink\.com|bico\.link|bicolink\.net|bclnk\.net|honmia\.com|sfl\.gl|(khadd?avi)\.(com|net))$/i;
+
 const DEFAULT_SKIP_HOST_RE =
-  /(^|\.)(w3\.org|google\.com|googleapis\.com|gstatic\.com|cloudflare\.com|cloudflareinsights\.com|jsdelivr\.net|unpkg\.com|bootstrapcdn\.com|fontawesome\.com|jquery\.com|googletagmanager\.com|google-analytics\.com|doubleclick\.net|sentry\.io|facebook\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|discord\.com|discord\.gg)$/i;
+  /(^|\.)(w3\.org|google\.com|googleapis\.com|gstatic\.com|cloudflare\.com|cloudflareinsights\.com|jsdelivr\.net|unpkg\.com|bootstrapcdn\.com|fontawesome\.com|jquery\.com|googletagmanager\.com|google-analytics\.com|doubleclick\.net|sentry\.io|facebook\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|instagram\.com|tiktok\.com|discord\.com|discord\.gg|nolatec\.org)$/i;
 
 function isCloudflareChallenge(status, html = "", headers = null) {
   const body = String(html || "");
   const serverHdr = headers && typeof headers.get === "function" ? String(headers.get("server") || "") : "";
   const cfMitigated = headers && typeof headers.get === "function" ? String(headers.get("cf-mitigated") || "") : "";
 
-  if (cfMitigated && /challenge|managed|interactive|js_challenge/i.test(cfMitigated)) {
+  if (cfMitigated && /challenge|managed|interactive|js_challenge|block/i.test(cfMitigated)) {
     return true;
   }
   if (
     [403, 429, 503].includes(Number(status)) &&
-    (/cf-browser-verification|challenge-platform|__cf_chl_|just a moment\.\.\.|checking your browser|enable javascript and cookies|ray id/i.test(
+    (/cf-browser-verification|challenge-platform|__cf_chl_|just a moment\.\.\.|checking your browser|enable javascript and cookies|ray id|attention required/i.test(
       body
     ) ||
       /cloudflare/i.test(serverHdr))
@@ -85,8 +88,9 @@ function isNoiseAsset(u) {
   return false;
 }
 
-function extractUrlFromText(text, baseUrl, skipHostRe = DEFAULT_SKIP_HOST_RE) {
+function extractUrlFromText(text, baseUrl, skipHostRe = DEFAULT_SKIP_HOST_RE, opts = {}) {
   if (!text) return null;
+  const allowIntermediate = Boolean(opts && opts.allowIntermediate);
   const unescaped = decodeHtmlEntities(
     String(text)
       .replace(/\\u002[fF]/g, "/")
@@ -102,9 +106,9 @@ function extractUrlFromText(text, baseUrl, skipHostRe = DEFAULT_SKIP_HOST_RE) {
 
   const candidates = [];
 
-  // 1. Query param destination patterns inside links (e.g. ?url=https://... or ?dest=... or ?r=...)
+  // 1. Query param destination patterns inside links
   for (const m of unescaped.matchAll(
-    /[?&](?:url|link|dest|destination|target|redirect|r|u|to|goto|out)=([^&"'<>\s]+)/gi
+    /[?&](?:url|link|dest|destination|target|redirect|r|u|to|goto|out|next)=([^&"'<>\s]+)/gi
   )) {
     try {
       const dec = decodeURIComponent(m[1]);
@@ -116,14 +120,15 @@ function extractUrlFromText(text, baseUrl, skipHostRe = DEFAULT_SKIP_HOST_RE) {
     } catch {}
   }
 
-  // 2. JS redirect / assignment / button href / data attributes
+  // 2. JS redirect / assignment / button href / data attributes / window.open / fetch/xhr endpoints
   const directPatterns = [
-    /(?:window\.location(?:\.href)?|location\.href|location\.assign|location\.replace)\s*(?:=|\()\s*["'`]([^"'`\s]+)["'`]/gi,
+    /(?:window\.location(?:\.href)?|location\.href|location\.assign|location\.replace|top\.location(?:\.href)?|self\.location(?:\.href)?)\s*(?:=|\()\s*["'`]([^"'`\s]+)["'`]/gi,
     /window\.open\s*\(\s*["'`]([^"'`\s]+)["'`]/gi,
-    /(?:var|let|const)\s+(?:dest|destination|target|targetUrl|bypassUrl|finalUrl|redirectUrl|unlockUrl|link|url)\w*\s*[:=]\s*["'`]([^"'`\s]+)["'`]/gi,
+    /(?:var|let|const)\s+(?:dest|destination|target|targetUrl|bypassUrl|finalUrl|redirectUrl|unlockUrl|link|url|nextUrl|goUrl)\w*\s*[:=]\s*["'`]([^"'`\s]+)["'`]/gi,
+    /["'`](?:dest|destination|target|target_url|bypass_url|final_url|redirect_url|redirect|url|link)["'`]\s*[:=]\s*["'`]([^"'`\s]+)["'`]/gi,
     /data-(?:url|link|href|target|dest|destination|redirect)=["'`]([^"'`\s]+)["'`]/gi,
-    /<a[^>]+(?:id|class)=["'][^"']*(?:get-?link|unlock|continue|proceed|destination|target|redirect|go-?link|btn-link)[^"']*["'][^>]*href=["'`]([^"'`\s]+)["'`]/gi,
-    /<a[^>]+href=["'`]([^"'`\s]+)["'`][^>]*(?:id|class)=["'][^"']*(?:get-?link|unlock|continue|proceed|destination|target|redirect|go-?link|btn-link)/gi,
+    /<a[^>]+(?:id|class)=["'][^"']*(?:get-?link|unlock|continue|proceed|destination|target|redirect|go-?link|btn-link|next|skip)[^"']*["'][^>]*href=["'`]([^"'`\s]+)["'`]/gi,
+    /<a[^>]+href=["'`]([^"'`\s]+)["'`][^>]*(?:id|class)=["'][^"']*(?:get-?link|unlock|continue|proceed|destination|target|redirect|go-?link|btn-link|next|skip)/gi,
   ];
 
   for (const re of directPatterns) {
@@ -153,9 +158,9 @@ function extractUrlFromText(text, baseUrl, skipHostRe = DEFAULT_SKIP_HOST_RE) {
       const h = resolved.hostname.toLowerCase();
       if (!h) continue;
       if (skipHostRe && skipHostRe.test(h)) continue;
+      if (!allowIntermediate && INTERMEDIATE_HOST_RE.test(h)) continue;
       if (isNoiseAsset(resolved)) continue;
       if (baseUrl && resolved.href === baseUrl) continue;
-      // Avoid returning pure homepage of the same shortener host unless path is deep
       if (baseHost && h === baseHost && (!resolved.pathname || resolved.pathname === "/")) {
         continue;
       }
@@ -264,7 +269,6 @@ class SmartHttpSession {
     const ck = this.getCookieHeader(urlStr);
     if (ck) headers.Cookie = ck;
 
-    // Remove undefined values
     for (const k of Object.keys(headers)) {
       if (headers[k] === undefined) delete headers[k];
     }
@@ -307,7 +311,7 @@ class SmartHttpSession {
   }
 
   async follow(startUrl, opts = {}) {
-    const maxHops = opts.maxHops || 10;
+    const maxHops = opts.maxHops || 12;
     let cur = startUrl;
     let prevReferer = opts.referer || "";
     const hops = [];
@@ -321,9 +325,8 @@ class SmartHttpSession {
         timeoutMs: opts.timeoutMs,
       });
 
-      // Jika terkena Cloudflare challenge, coba 1x retry dengan UA alternatif & jeda singkat
       if (resp.cfChallenge && i === 0) {
-        await new Promise((r) => setTimeout(r, 650));
+        await new Promise((r) => setTimeout(r, 600));
         const altUa = this.ua === DESKTOP_UA ? MOBILE_UA : DESKTOP_UA;
         const retryResp = await this.requestOnce(cur, {
           method: i === 0 && opts.method ? opts.method : "GET",
@@ -348,7 +351,6 @@ class SmartHttpSession {
         continue;
       }
 
-      // Cek meta refresh redirect pada HTML
       const metaMatch =
         resp.text &&
         resp.text.match(
@@ -374,6 +376,7 @@ module.exports = {
   DESKTOP_UA,
   MOBILE_UA,
   IOS_UA,
+  INTERMEDIATE_HOST_RE,
   DEFAULT_SKIP_HOST_RE,
   isCloudflareChallenge,
   decodeHtmlEntities,

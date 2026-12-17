@@ -175,7 +175,7 @@ function makeClient() {
     const xsrf = getCookieValue(session, host, "XSRF-TOKEN");
     if (!xsrf) {
       throw new SflError(
-        "Cookie XSRF-TOKEN tidak tersedia (kemungkinan terkena challenge Cloudflare atau sesi belum terbentuk).",
+        "Cookie XSRF-TOKEN tidak tersedia (halaman sfl.gl memblokir IP server/datacenter dengan tantangan Cloudflare 403).",
         "host=" + host
       );
     }
@@ -257,7 +257,6 @@ function makeClient() {
         continue;
       }
 
-      // Coba ekstrak URL tujuan langsung jika tersedia di halaman
       const directDest = !lastCf ? extractUrlFromText(res.text, url, SKIP_HOST_RE) : null;
       if (directDest && !isSfl(new URL(directDest).hostname)) {
         return { url: directDest, body: res.text, gate: false, directDestination: directDest };
@@ -266,7 +265,7 @@ function makeClient() {
       if (res.status >= 400) {
         if (lastCf) {
           throw new SflError(
-            `Halaman ${new URL(url).hostname} diblokir/ditantang Cloudflare (HTTP ${res.status}).`,
+            `Halaman ${new URL(url).hostname} diblokir Cloudflare WAF (HTTP ${res.status}) pada IP server/Vercel.`,
             url
           );
         }
@@ -327,7 +326,7 @@ function makeClient() {
         if (fallbackDest) return bersih(fallbackDest);
         if (page.cfChallenge) {
           throw new SflError(
-            "Halaman gate SafelinkU terhalang Cloudflare JS/Managed challenge.",
+            "Halaman gate SafelinkU diblokir Cloudflare WAF (HTTP 403) pada IP server/Vercel.",
             page.url
           );
         }
@@ -344,7 +343,7 @@ function makeClient() {
       }
 
       if (s.step === 1) {
-        await sleep(3500);
+        await sleep(3000);
         const v = await api(page.url, "/api/verify", { _a: 0 });
         const next = new URL(v.target || "/redirect.php", page.url).href;
         page = await navigate(next, page.url, chain);
@@ -353,7 +352,7 @@ function makeClient() {
       }
 
       if (s.step === 2) {
-        await sleep(2000);
+        await sleep(1800);
         const a = Math.floor(Math.random() * 1000);
         const size = (VW + a) * 2 + "." + (VH + a) * 2;
         const g = await api(page.url, "/api/go", { key: a, size, ado: null });
