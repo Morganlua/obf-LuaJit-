@@ -11,7 +11,6 @@
       padding: 0;
     }
 
-    /* Bar Loading saat pertama kali membuka web */
     #boot-loader {
       position: fixed;
       inset: 0;
@@ -271,14 +270,16 @@
 
     .log-list li {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 8px;
       line-height: 1.4;
+      word-break: break-word;
     }
 
     .log-bullet {
       font-weight: 700;
       color: #9ca3af;
+      flex-shrink: 0;
     }
 
     .step-active {
@@ -324,6 +325,11 @@
     .result-box.has-link {
       color: #ffffff;
       border-color: #4b5563;
+    }
+
+    .result-box.is-error {
+      color: #fca5a5;
+      border-color: #7f1d1d;
     }
 
     .action-row {
@@ -399,9 +405,10 @@
           class="neo-field"
           placeholder="Tempel link short link di sini..."
           oninput="detectEngineLive()"
+          onkeydown="if(event.key==='Enter'){startBypass();}"
           autocomplete="off"
         />
-        <button type="button" class="btn-secondary" onclick="pasteLink()">Tempel</button>
+        <button type="button" class="btn-secondary" id="pasteBtn" onclick="pasteLink()">Tempel</button>
       </div>
 
       <div class="engine-bar">
@@ -459,7 +466,6 @@
       },
     ];
 
-    // Animasi bar loading saat halaman pertama kali dibuka
     window.addEventListener("DOMContentLoaded", () => {
       const loader = document.getElementById("boot-loader");
       const fill = document.getElementById("bootFill");
@@ -467,18 +473,18 @@
       let val = 0;
 
       const timer = setInterval(() => {
-        val += Math.floor(Math.random() * 18) + 12;
+        val += Math.floor(Math.random() * 20) + 15;
         if (val >= 100) {
           val = 100;
           clearInterval(timer);
           fill.style.width = "100%";
           pct.textContent = "100%";
-          setTimeout(() => loader.classList.add("hide"), 180);
+          setTimeout(() => loader.classList.add("hide"), 150);
         } else {
           fill.style.width = val + "%";
           pct.textContent = val + "%";
         }
-      }, 45);
+      }, 40);
     });
 
     function detectEngineLive() {
@@ -538,7 +544,7 @@
       const msBadge = document.getElementById("msBadge");
       msTimerId = setInterval(() => {
         msBadge.textContent = `${Math.round(performance.now() - tStart)} ms`;
-      }, 25);
+      }, 30);
     }
 
     function stopMsCounter(finalMs = null) {
@@ -553,18 +559,24 @@
 
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    function setResultLink(url) {
+    function setResultLink(url, isError = false, errorMsg = "") {
       const box = document.getElementById("resultBox");
       const openBtn = document.getElementById("openBtn");
       currentResultUrl = url || "";
+      box.classList.remove("has-link", "is-error");
+
       if (currentResultUrl) {
         box.textContent = currentResultUrl;
         box.classList.add("has-link");
         openBtn.href = currentResultUrl;
         openBtn.classList.remove("disabled-link");
+      } else if (isError && errorMsg) {
+        box.textContent = errorMsg;
+        box.classList.add("is-error");
+        openBtn.href = "#";
+        openBtn.classList.add("disabled-link");
       } else {
         box.textContent = "Link akan muncul di sini";
-        box.classList.remove("has-link");
         openBtn.href = "#";
         openBtn.classList.add("disabled-link");
       }
@@ -585,6 +597,7 @@
           "Menyiapkan Link",
           "Selesai berhasil",
         ]);
+        setResultLink("", true, "Masukkan link terlebih dahulu.");
         return;
       }
 
@@ -595,18 +608,25 @@
       const tStart = performance.now();
       startMsCounter(tStart);
 
-      // Langkah 1: Membaca Link -> hijau lalu pindah ke Langkah 2: Proses
       renderLogStates(["active", "", "", ""]);
-      await wait(160);
+      await wait(140);
       renderLogStates(["done", "active", "", ""]);
 
       let fetchDone = false;
       let apiResponse = null;
       let fetchError = null;
 
-      const reqPromise = fetch(`/api/bypass?url=${encodeURIComponent(rawUrl)}`)
+      const reqPromise = fetch(`/api/bypass?url=${encodeURIComponent(rawUrl)}`, {
+        cache: "no-store",
+      })
         .then(async (res) => {
-          const json = await res.json();
+          const text = await res.text();
+          let json = {};
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = { status: false, error: `Respon server tidak valid (HTTP ${res.status})` };
+          }
           return { ok: res.ok, status: res.status, json };
         })
         .catch((err) => {
@@ -617,51 +637,57 @@
           fetchDone = true;
         });
 
-      // Selama menunggu request, biarkan langkah Proses aktif dan ms terus berjalan
-      await wait(180);
+      await wait(160);
       if (!fetchDone) {
-        await Promise.race([reqPromise, wait(2200)]);
+        await Promise.race([reqPromise, wait(2500)]);
       }
       apiResponse = await reqPromise;
 
       if (fetchError || !apiResponse) {
         const elapsed = performance.now() - tStart;
         stopMsCounter(elapsed);
+        const msg = (fetchError && fetchError.message) || "Koneksi gagal";
         renderLogStates(["done", "err", "", ""], [
           "Membaca Link",
-          `Proses gagal: ${(fetchError && fetchError.message) || "Koneksi gagal"}`,
+          `Proses gagal: ${msg}`,
           "Menyiapkan Link",
           "Selesai berhasil",
         ]);
+        setResultLink("", true, `Gagal terhubung ke API: ${msg}`);
         startBtn.disabled = false;
         startBtn.textContent = "Start";
         return;
       }
 
       const data = apiResponse.json || {};
-      const elapsed = data.execution_time_ms || performance.now() - tStart;
+      const elapsed =
+        typeof data.execution_time_ms === "number" && data.execution_time_ms > 0
+          ? data.execution_time_ms
+          : performance.now() - tStart;
 
       if (data.engine_label) {
         engineBadge.textContent = data.engine_label;
       }
 
-      if (apiResponse.ok && data.status && data.data && data.data.bypassed_url) {
-        // Langkah 2 selesai hijau -> Langkah 3: Menyiapkan Link aktif lalu hijau
-        renderLogStates(["done", "done", "active", ""]);
-        await wait(160);
+      const finalLink =
+        (data.data && data.data.bypassed_url) || data.bypassed_url || data.url || "";
 
-        // Langkah 4: Selesai berhasil hijau
+      if (apiResponse.ok && data.status && finalLink) {
+        renderLogStates(["done", "done", "active", ""]);
+        await wait(140);
         stopMsCounter(elapsed);
         renderLogStates(["done", "done", "done", "done"]);
-        setResultLink(data.data.bypassed_url);
+        setResultLink(finalLink);
       } else {
         stopMsCounter(elapsed);
+        const errMsg = data.error || "URL tujuan tidak ditemukan";
         renderLogStates(["done", "done", "err", ""], [
           "Membaca Link",
           "Proses",
-          `Gagal: ${data.error || "URL tujuan tidak ditemukan"}`,
+          `Gagal: ${errMsg}`,
           "Selesai berhasil",
         ]);
+        setResultLink("", true, `Gagal: ${errMsg}`);
       }
 
       startBtn.disabled = false;
